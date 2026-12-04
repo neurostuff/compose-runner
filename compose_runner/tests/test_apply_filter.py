@@ -163,3 +163,67 @@ def test_an_unsupported_column_type_is_rejected():
 
     with pytest.raises(ValueError, match="not supported"):
         runner.apply_filter(studyset, combine=False)
+
+
+def test_array_column_selects_the_analyses_whose_list_names_the_condition():
+    """An array note lists labels (the Cognitive Construct Atlas lists each analysis's constructs in one column)."""
+    runner, studyset = _runner(
+        {"filter": "constructs", "conditions": ["working memory"], "weights": [1]},
+        {"constructs": "array"},
+        [
+            _note("a1", ["working memory", "memory"], key="constructs"),
+            _note("a2", ["attention"], key="constructs"),
+            _note("a3", ["memory"], key="constructs"),
+        ],
+    )
+
+    first, second = runner.apply_filter(studyset, combine=False)
+
+    assert list(first.ids) == ["s1-a1"]
+    assert second is None
+
+
+def test_array_column_with_two_conditions_compares_the_two_labels():
+    """The second group names the second label and not the first: with a label every atlas analysis lists, it is
+    the rest of the atlas, leaving out analyses of the same studies that are not in it (a3, un-noted; a2, unlisted)."""
+    runner, studyset = _runner(
+        {"filter": "constructs", "conditions": ["memory", "atlas"], "weights": [1, -1]},
+        {"constructs": {"type": "array", "order": 0}},
+        [
+            _note("a1", ["atlas", "working memory", "memory"], key="constructs"),
+            _note("a2", [], key="constructs"),
+        ],
+    )
+
+    first, second = runner.apply_filter(studyset, combine=False)
+
+    assert list(first.ids) == ["s1-a1"]
+    assert list(second.ids) == []
+
+
+def test_array_column_second_group_leaves_out_the_first():
+    runner, studyset = _runner(
+        {"filter": "constructs", "conditions": ["memory", "atlas"], "weights": [1, -1]},
+        {"constructs": "array"},
+        [
+            _note("a1", ["atlas", "memory"], key="constructs"),
+            _note("a2", ["atlas", "attention"], key="constructs"),
+            _note("a3", ["attention"], key="constructs"),
+        ],
+    )
+
+    first, second = runner.apply_filter(studyset, combine=False)
+
+    assert list(first.ids) == ["s1-a1"]
+    assert list(second.ids) == ["s1-a2"]
+
+
+def test_an_array_column_no_list_names_selects_nothing():
+    runner, studyset = _runner(
+        {"filter": "constructs", "conditions": ["pain"], "weights": [1]},
+        {"constructs": "array"},
+        [_note("a1", ["memory"], key="constructs")],
+    )
+
+    with pytest.raises(ValueError, match="No analysis is selected.*names 'pain'"):
+        runner.apply_filter(studyset, combine=False)

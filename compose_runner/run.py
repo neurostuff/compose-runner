@@ -94,6 +94,17 @@ def _annotation_column(studyset, column):
     return ids, frame[column]
 
 
+def _names(values, label):
+    """Which of an array column's values list ``label``.
+
+    An array note is a list of strings (the Cognitive Construct Atlas lists each
+    analysis's constructs in one column, since a boolean column per construct
+    would put every construct in every analysis's note). An un-noted analysis is
+    NaN, which lists nothing.
+    """
+    return values.map(lambda v: isinstance(v, (list, tuple)) and label in v).astype(bool)
+
+
 def _truthy(values):
     """Which of an annotation column's values Python would call true.
 
@@ -579,6 +590,11 @@ class Runner:
                   can be single or multiple conditions
                 - string: filter by string column
                   can be single or multiple conditions
+                - array: filter by an array (list of strings) column: the first
+                  group lists the condition weighted 1; with two conditions the
+                  second group lists the condition weighted -1 and not the
+                  first (a label every analysis of a collection carries, such
+                  as "atlas", makes it the rest of that collection)
                 - database_studyset: use a reference studyset
                   only useful for multiple conditions
 
@@ -618,6 +634,9 @@ class Runner:
 
         elif column_type == "string":
             analysis_ids = list(analysis_id[note_value == weight_conditions[1]])
+        elif column_type == "array":
+            included = _names(note_value, weight_conditions[1])
+            analysis_ids = list(analysis_id[included])
         else:
             raise ValueError(f"Column type {column_type} not supported.")
 
@@ -630,6 +649,8 @@ class Runner:
                 + (
                     "is true."
                     if column_type == "boolean"
+                    else f"names {weight_conditions[1]!r}."
+                    if column_type == "array"
                     else f"equals {weight_conditions[1]!r}."
                 )
             )
@@ -648,6 +669,10 @@ class Runner:
         elif len(conditions) == 2 and not database_studyset:
             if column_type == "boolean":
                 second_analysis_ids = list(analysis_id[~included])
+            elif column_type == "array":
+                second_analysis_ids = list(
+                    analysis_id[_names(note_value, weight_conditions[-1]) & ~included]
+                )
             else:
                 second_analysis_ids = list(
                     analysis_id[note_value == weight_conditions[-1]]
