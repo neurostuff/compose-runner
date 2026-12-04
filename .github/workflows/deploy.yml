@@ -111,7 +111,10 @@ jobs:
           ECS_IMAGE_URI="${ECR_REGISTRY}/${ECS_IMAGE_REPOSITORY}:${VERSION}"
           LAMBDA_IMAGE_URI="${ECR_REGISTRY}/${LAMBDA_IMAGE_REPOSITORY}:${VERSION}"
 
+          # One image manifest per tag (no index or attestation manifests), as Lambda and ECS have always been given.
           docker build \
+            --provenance=false \
+            --sbom=false \
             --file Dockerfile \
             --build-arg COMPOSE_RUNNER_VERSION="${VERSION}" \
             --tag "${ECS_IMAGE_URI}" \
@@ -119,6 +122,8 @@ jobs:
           docker push "${ECS_IMAGE_URI}"
 
           docker build \
+            --provenance=false \
+            --sbom=false \
             --file aws_lambda/Dockerfile \
             --build-arg COMPOSE_RUNNER_VERSION="${VERSION}" \
             --tag "${LAMBDA_IMAGE_URI}" \
