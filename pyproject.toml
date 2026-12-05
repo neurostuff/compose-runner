@@ -18,7 +18,8 @@ dependencies = [
     "nimare[parquet]==0.22.0",
     "click",
     "requests",
-    "sentry-sdk",
+    # compose_runner/sentry.py uses sentry-sdk 3's defaults; 3.0 removed send_default_pii
+    "sentry-sdk>=3,<4",
     "numpy",
     "neurostore-sdk>=1.1",
     "neurosynth-compose-sdk>=1.2",
