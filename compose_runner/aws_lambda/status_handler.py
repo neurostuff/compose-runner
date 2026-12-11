@@ -19,6 +19,28 @@ RESULTS_BUCKET_ENV = "RESULTS_BUCKET"
 RESULTS_PREFIX_ENV = "RESULTS_PREFIX"
 METADATA_FILENAME = "metadata.json"
 
+# What a status response may carry from the execution output and from the
+# task's metadata.json. Executions started before the state machine stopped
+# writing it still hold the full ECS task description and the results bucket
+# in their output, so both are filtered here as well as at the source.
+PUBLIC_OUTPUT_FIELDS = ("status", "artifact_prefix", "meta_analysis_id")
+PUBLIC_RESULT_FIELDS = (
+    "artifact_prefix",
+    "meta_analysis_id",
+    "result_url",
+    "compose_runner_version",
+)
+
+# Fail states in the state machine whose causes are written for users.
+PUBLIC_FAILURE_ERRORS = frozenset(
+    {"ComposeRunnerTaskFailed", "CostLimitExceeded", "CostCheckFailed"}
+)
+FAILURE_MESSAGES = {
+    "FAILED": "The meta-analysis run failed.",
+    "TIMED_OUT": "The meta-analysis run took too long and was stopped.",
+    "ABORTED": "The meta-analysis run was cancelled.",
+}
+
 
 def _serialize_dt(value: datetime) -> str:
     return value.astimezone().isoformat()
@@ -48,9 +70,27 @@ def _parse_output(output: Optional[str]) -> Dict[str, Any]:
     if not output:
         return {}
     try:
-        return json.loads(output)
+        doc = json.loads(output)
     except json.JSONDecodeError:
-        return {"raw_output": output}
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _pick(doc: Dict[str, Any], fields: tuple) -> Dict[str, Any]:
+    return {field: doc[field] for field in fields if doc.get(field) is not None}
+
+
+def _failure_message(status: str, description: Dict[str, Any]) -> Optional[str]:
+    """A user-facing error for an execution that did not succeed, else None.
+
+    Only causes written by the state machine's own Fail states are passed on:
+    any other cause may be an ECS task description or an AWS error message.
+    """
+    if status == "FAILED" and description.get("error") in PUBLIC_FAILURE_ERRORS:
+        cause = description.get("cause")
+        if cause:
+            return cause
+    return FAILURE_MESSAGES.get(status)
 
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
@@ -67,14 +107,14 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     try:
         description = _SFN.describe_execution(executionArn=job_id)
     except ClientError as error:
-        body = {"status": "FAILED", "error": error.response["Error"]["Message"]}
+        # AWS error messages name the execution ARN: return a fixed message.
+        not_found = error.response["Error"]["Code"] == "ExecutionDoesNotExist"
+        body = {
+            "status": "FAILED",
+            "error": "Job not found." if not_found else "Could not read job status.",
+        }
         if request.is_http:
-            status_code = (
-                404
-                if error.response["Error"]["Code"] == "ExecutionDoesNotExist"
-                else 500
-            )
-            return request.respond(body, status_code=status_code)
+            return request.respond(body, status_code=404 if not_found else 500)
         raise
 
     status = description["status"]
@@ -87,7 +127,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         body["stop_time"] = _serialize_dt(description["stopDate"])
 
     output_doc = _parse_output(description.get("output"))
-    body["output"] = output_doc
+    body["output"] = _pick(output_doc, PUBLIC_OUTPUT_FIELDS)
 
     artifact_prefix = description.get("name")
     if not artifact_prefix:
@@ -97,16 +137,16 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     body["artifact_prefix"] = artifact_prefix
 
     if status in {"SUCCEEDED", "FAILED"}:
-        results_info = output_doc.get("results") or {}
-        bucket = results_info.get("bucket") or os.environ.get(RESULTS_BUCKET_ENV)
-        prefix = results_info.get("prefix") or os.environ.get(RESULTS_PREFIX_ENV)
+        bucket = os.environ.get(RESULTS_BUCKET_ENV)
+        prefix = os.environ.get(RESULTS_PREFIX_ENV)
 
         if bucket and artifact_prefix:
             metadata = _load_metadata(bucket, prefix, artifact_prefix)
             if metadata:
-                body["result"] = metadata
+                body["result"] = _pick(metadata, PUBLIC_RESULT_FIELDS)
 
-        if status == "FAILED":
-            body["error"] = output_doc.get("error")
+    error = _failure_message(status, description)
+    if error:
+        body["error"] = error
 
     return request.respond(body)

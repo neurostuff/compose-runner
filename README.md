@@ -22,6 +22,15 @@ The deployed architecture works like this:
 - `ComposeRunnerLogPoller` streams the ECS CloudWatch Logs for a given `artifact_prefix`,
   while `ComposeRunnerResultsFetcher` returns presigned URLs for stored artifacts.
 
+Status responses, the execution output and the task's log lines name no AWS
+infrastructure, because Compose passes them on to its API clients. The execution output is
+`{"status", "artifact_prefix", "meta_analysis_id"}`. The status endpoint adds
+`result` (`result_url` and `compose_runner_version`, from `metadata.json`) and,
+when a run did not succeed, a user-facing `error`. Failures end in Fail states
+with fixed causes (`ComposeRunnerTaskFailed`, `CostCheckFailed`,
+`CostLimitExceeded`). The task's own error message is in its `workflow.failed` log
+line, with AWS resource names redacted.
+
 1. Create a virtual environment and install the CDK dependencies:
    ```bash
    cd infra/cdk

@@ -226,7 +226,10 @@ class ComposeRunnerStack(Stack):
                     environment=container_env_overrides,
                 )
             ],
-            result_path="$.ecs",
+            # The RUN_JOB result is the whole ECS task description (account id,
+            # subnet, ENI, private IP, container environment overrides). Nothing
+            # downstream needs it, so it never enters the execution state.
+            result_path=sfn.JsonPath.DISCARD,
         )
 
         run_task_large = tasks.EcsRunTask(
@@ -247,7 +250,10 @@ class ComposeRunnerStack(Stack):
                     environment=container_env_overrides,
                 )
             ],
-            result_path="$.ecs",
+            # The RUN_JOB result is the whole ECS task description (account id,
+            # subnet, ENI, private IP, container environment overrides). Nothing
+            # downstream needs it, so it never enters the execution state.
+            result_path=sfn.JsonPath.DISCARD,
         )
 
         run_task_standard.add_retry(
@@ -293,18 +299,43 @@ class ComposeRunnerStack(Stack):
             )
         )
 
+        # The execution output is kept in Step Functions history and returned by
+        # DescribeExecution, so it carries only what callers need: no ECS task
+        # description, no bucket, no keys. The result URL is written by the task
+        # to metadata.json and served by the status handler.
         run_output = sfn.Pass(
             self,
             "ComposeRunnerOutput",
             parameters={
+                "status": "SUCCEEDED",
                 "artifact_prefix.$": "$.artifact_prefix",
                 "meta_analysis_id.$": "$.meta_analysis_id",
-                "environment.$": "$.environment",
-                "results.$": "$.results",
-                "task_size.$": "$.task_size",
-                "ecs.$": "$.ecs",
             },
         )
+
+        # A failed RUN_JOB task reports the whole ECS task description as its
+        # error cause, and a failed Lambda reports its error message; either
+        # would become the execution's cause. Failures end in Fail states with
+        # fixed, user-facing causes instead. The task's own error is in its logs.
+        task_failed = sfn.Fail(
+            self,
+            "ComposeRunnerTaskFailed",
+            error="ComposeRunnerTaskFailed",
+            cause="The meta-analysis task failed. See the job logs for the error.",
+        )
+        cost_check_failed = sfn.Fail(
+            self,
+            "CostCheckFailed",
+            error="CostCheckFailed",
+            cause="The monthly spend check could not be completed.",
+        )
+
+        for run_task in (run_task_standard, run_task_large):
+            run_task.add_catch(
+                task_failed,
+                errors=["States.ALL"],
+                result_path=sfn.JsonPath.DISCARD,
+            )
 
         task_selection = sfn.Choice(
             self,
@@ -334,6 +365,11 @@ class ComposeRunnerStack(Stack):
             lambda_function=cost_check_function,
             payload=sfn.TaskInput.from_object({"stateInput.$": "$"}),
             result_path="$.cost_check",
+        )
+        cost_check_step.add_catch(
+            cost_check_failed,
+            errors=["States.ALL"],
+            result_path=sfn.JsonPath.DISCARD,
         )
 
         definition_chain = cost_check_step.next(enforce_cost_limit)

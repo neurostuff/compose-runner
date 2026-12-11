@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -38,9 +39,28 @@ DELETE_TMP_ENV = "DELETE_TMP"
 METADATA_FILENAME = "metadata.json"
 
 
+# These log lines are served to Compose by the log poller, so they name no
+# AWS resources: no bucket, no ARNs, no keys.
+_INFRA_PATTERNS = (
+    re.compile(r"arn:aws[a-z-]*:[^\s\"',]*"),
+    re.compile(r"s3://[^\s\"',]*"),
+    re.compile(r"\b[\w.-]+\.amazonaws\.com\b"),
+)
+
+
 def _log(artifact_prefix: str, message: str, **details: Any) -> None:
     payload = {"artifact_prefix": artifact_prefix, "message": message, **details}
     logger.info(json.dumps(payload))
+
+
+def _redact(text: str, *names: Optional[str]) -> str:
+    """Remove AWS resource names from free text, such as an exception message."""
+    for name in names:
+        if name:
+            text = text.replace(name, "[redacted]")
+    for pattern in _INFRA_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+    return text
 
 
 def _iter_result_files(result_dir: Path) -> Iterable[Path]:
@@ -67,7 +87,6 @@ def _write_metadata(
         f"{prefix.rstrip('/')}/{artifact_prefix}" if prefix else artifact_prefix
     )
     key = f"{base_prefix}/{METADATA_FILENAME}"
-    metadata["metadata_key"] = key
     _S3_CLIENT.put_object(
         Bucket=bucket,
         Key=key,
@@ -134,20 +153,22 @@ def main() -> None:
             "artifact_prefix": artifact_prefix,
             "meta_analysis_id": meta_analysis_id,
             "result_url": url,
-            "artifacts_bucket": bucket,
-            "artifacts_prefix": prefix,
             "compose_runner_version": compose_runner_version,
         }
 
         if bucket:
             _upload_results(artifact_prefix, result_dir, bucket, prefix)
-            _log(artifact_prefix, "artifacts.uploaded", bucket=bucket, prefix=prefix)
+            _log(artifact_prefix, "artifacts.uploaded")
             _write_metadata(bucket, prefix, artifact_prefix, metadata)
-            _log(artifact_prefix, "metadata.written", bucket=bucket, prefix=prefix)
+            _log(artifact_prefix, "metadata.written")
 
         _log(artifact_prefix, "workflow.success", result_url=url)
     except Exception as exc:  # noqa: broad-except
-        _log(artifact_prefix, "workflow.failed", error=str(exc))
+        _log(
+            artifact_prefix,
+            "workflow.failed",
+            error=_redact(str(exc), bucket, nsc_key, nv_key),
+        )
         raise
     finally:
         delete_tmp = _bool_from_env(os.environ.get(DELETE_TMP_ENV, "true"))
