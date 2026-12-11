@@ -14,6 +14,10 @@ except ModuleNotFoundError:
     Template = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# The repository root, for the summary handler the state machine invokes.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from compose_runner.aws_lambda import run_summary  # noqa: E402
 
 if cdk is not None:
     from stacks import ComposeRunnerImageRepositoriesStack, ComposeRunnerStack
@@ -98,9 +102,11 @@ def _state_machine_definition(template: dict) -> dict:
 
 
 def _apply_result_path(state_input: dict, result_path, result) -> dict:
-    """Step Functions ResultPath for the two forms this machine uses."""
+    """Step Functions ResultPath for the forms this machine uses."""
     if result_path is None:
         return dict(state_input)
+    if result_path == "$":
+        return result
     assert result_path.startswith("$.") and "." not in result_path[2:]
     return {**state_input, result_path[2:]: result}
 
@@ -118,6 +124,8 @@ def _apply_parameters(parameters: dict, state_input: dict) -> dict:
 
 ACCOUNT_ID = "123456789012"
 BUCKET = "composerunnerstack-composerunnerresults-abc123"
+IMAGE = f"{ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/compose-runner-ecs:0.7.8"
+OOM_REASON = "OutOfMemoryError: Container killed due to memory usage"
 
 # The input the submit Lambda starts an execution with.
 EXECUTION_INPUT = {
@@ -132,37 +140,69 @@ EXECUTION_INPUT = {
     "nv_key": "",
 }
 
-# A RUN_JOB result: the ECS task description, abridged.
-ECS_RUN_JOB_RESULT = {
-    "Attachments": [
-        {
-            "Details": [
-                {"Name": "subnetId", "Value": "subnet-0a1b2c3d4e5f60718"},
-                {"Name": "networkInterfaceId", "Value": "eni-0123456789abcdef0"},
-                {"Name": "privateIPv4Address", "Value": "10.0.1.23"},
-            ]
-        }
-    ],
-    "TaskArn": f"arn:aws:ecs:us-east-1:{ACCOUNT_ID}:task/ComposeRunner/abc",
-    "Overrides": {
-        "ContainerOverrides": [
+
+def _ecs_task(exit_code: int, reason: str | None = None) -> dict:
+    """A RUN_JOB result (the ECS task description), abridged."""
+    container = {
+        "Name": "ComposeRunnerContainer",
+        "Image": IMAGE,
+        "ExitCode": exit_code,
+        "ContainerArn": f"arn:aws:ecs:us-east-1:{ACCOUNT_ID}:container/c1",
+        "NetworkInterfaces": [{"PrivateIpv4Address": "10.0.1.23"}],
+    }
+    if reason:
+        container["Reason"] = reason
+    return {
+        "Attachments": [
             {
-                "Environment": [
-                    {"Name": "NSC_KEY", "Value": ""},
-                    {"Name": "NV_KEY", "Value": ""},
-                    {"Name": "RESULTS_BUCKET", "Value": BUCKET},
+                "Details": [
+                    {"Name": "subnetId", "Value": "subnet-0a1b2c3d4e5f60718"},
+                    {"Name": "networkInterfaceId", "Value": "eni-0123456789abcdef0"},
+                    {"Name": "privateIPv4Address", "Value": "10.0.1.23"},
                 ]
             }
-        ]
-    },
-}
+        ],
+        "TaskArn": f"arn:aws:ecs:us-east-1:{ACCOUNT_ID}:task/ComposeRunner/abc",
+        "Containers": [container],
+        "StopCode": "EssentialContainerExited",
+        "StoppedReason": "Essential container in task exited",
+        "Overrides": {
+            "ContainerOverrides": [
+                {
+                    "Environment": [
+                        {"Name": "NSC_KEY", "Value": ""},
+                        {"Name": "NV_KEY", "Value": ""},
+                        {"Name": "RESULTS_BUCKET", "Value": BUCKET},
+                    ]
+                }
+            ]
+        },
+    }
 
-FORBIDDEN = (ACCOUNT_ID, BUCKET, "arn:aws", "subnet-", "eni-", "10.0.1.23", "NSC_KEY", "NV_KEY")
+
+FORBIDDEN = (
+    ACCOUNT_ID,
+    BUCKET,
+    "arn:aws",
+    "amazonaws.com",
+    "subnet-",
+    "eni-",
+    "10.0.1.23",
+    "NSC_KEY",
+    "NV_KEY",
+    "nsc_key",
+    "Environment",
+)
 
 
 @unittest.skipIf(cdk is None, "aws_cdk is not installed in this test environment")
 class ComposeRunnerExecutionOutputTest(unittest.TestCase):
-    """The execution output and failure causes name no AWS infrastructure."""
+    """The execution output and failure cause explain the run without infrastructure.
+
+    Each test follows a path through the synthesized definition as Step
+    Functions would, running compose_runner's summary handler where the state
+    machine invokes the summary Lambda.
+    """
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -179,72 +219,135 @@ class ComposeRunnerExecutionOutputTest(unittest.TestCase):
             lambda_image_repository=repositories.lambda_image_repository,
             env=cdk.Environment(account=ACCOUNT_ID, region="us-east-1"),
         )
-        cls.states = _state_machine_definition(Template.from_stack(stack).to_json())["States"]
+        template = Template.from_stack(stack).to_json()
+        cls.states = _state_machine_definition(template)["States"]
+        cls.template_json = json.dumps(template)
 
-    def _sample_output(self, task_state: str) -> dict:
-        """Follow the success path through the definition, as Step Functions would."""
-        states = self.states
-        state_input = dict(EXECUTION_INPUT)
-
-        cost_check = states["CheckMonthlyCost"]
-        state_input = _apply_result_path(
-            state_input,
+    def _after_cost_check(self) -> dict:
+        cost_check = self.states["CheckMonthlyCost"]
+        self.assertEqual(cost_check["Next"], "EnforceMonthlyCostLimit")
+        return _apply_result_path(
+            dict(EXECUTION_INPUT),
             cost_check["ResultPath"],
             {"Payload": {"status": "OK", "allowed": True}, "StatusCode": 200},
         )
-        self.assertEqual(cost_check["Next"], "EnforceMonthlyCostLimit")
 
-        task = states[task_state]
-        state_input = _apply_result_path(state_input, task["ResultPath"], ECS_RUN_JOB_RESULT)
-        self.assertEqual(task["Next"], "ComposeRunnerOutput")
+    def _invoke_summary(self, state_name: str, state_input: dict) -> dict:
+        state = self.states[state_name]
+        self.assertIn("run_summary.handler", self.template_json)
+        payload = _apply_parameters(state["Parameters"], state_input)
+        result = run_summary.handler(json.loads(json.dumps(payload)), None)
+        return _apply_result_path(state_input, state.get("ResultPath", "$"), result)
 
-        output_state = states["ComposeRunnerOutput"]
-        self.assertTrue(output_state.get("End"))
-        return _apply_parameters(output_state["Parameters"], state_input)
+    def success_output(self, task_state: str, ecs_result: dict) -> dict:
+        task = self.states[task_state]
+        state = _apply_result_path(self._after_cost_check(), task["ResultPath"], ecs_result)
+        self.assertEqual(task["Next"], "SummarizeRun")
+        self.assertTrue(self.states["SummarizeRun"].get("End"))
+        return self._invoke_summary("SummarizeRun", state)
 
-    def test_execution_output_carries_only_job_fields(self) -> None:
+    def failure_cause(self, state_name: str, state: dict, error: dict) -> tuple:
+        """Follow a caught failure to the Fail state: its (Error, Cause)."""
+        catcher = self.states[state_name]["Catch"][0]
+        self.assertEqual(catcher["ErrorEquals"], ["States.ALL"])
+        self.assertEqual(catcher["Next"], "SummarizeFailure")
+        state = _apply_result_path(state, catcher["ResultPath"], error)
+        state = self._invoke_summary("SummarizeFailure", state)
+        fail = self.states[self.states["SummarizeFailure"]["Next"]]
+        self.assertEqual(fail["Type"], "Fail")
+        self.assertEqual(fail["CausePath"], "States.JsonToString($.summary)")
+        return fail["Error"], json.dumps(state["summary"], separators=(",", ":"))
+
+    def test_successful_run_output(self) -> None:
         expected = {
-            "status": "SUCCEEDED",
             "artifact_prefix": EXECUTION_INPUT["artifact_prefix"],
             "meta_analysis_id": EXECUTION_INPUT["meta_analysis_id"],
+            "environment": "production",
+            "task_size": "standard",
+            "ecs": {
+                "StopCode": "EssentialContainerExited",
+                "StoppedReason": "Essential container in task exited",
+                "Containers": [{"Name": "ComposeRunnerContainer", "ExitCode": 0}],
+            },
         }
         for task_state in ("RunFargateJob", "RunFargateJobLarge"):
             with self.subTest(task_state=task_state):
-                output = self._sample_output(task_state)
+                output = self.success_output(task_state, _ecs_task(0))
                 self.assertEqual(output, expected)
                 for needle in FORBIDDEN:
                     self.assertNotIn(needle, json.dumps(output))
 
-    def test_ecs_task_result_is_discarded(self) -> None:
+    def test_oom_killed_run_cause(self) -> None:
+        ecs_failure = {
+            "Error": "States.TaskFailed",
+            "Cause": json.dumps(_ecs_task(137, OOM_REASON)),
+        }
         for task_state in ("RunFargateJob", "RunFargateJobLarge"):
             with self.subTest(task_state=task_state):
-                task = self.states[task_state]
-                self.assertIn("ResultPath", task)
-                self.assertIsNone(task["ResultPath"])
-                self.assertNotIn("ResultSelector", task)
+                error, cause = self.failure_cause(
+                    task_state, self._after_cost_check(), ecs_failure
+                )
+                self.assertEqual(error, "ComposeRunnerFailed")
+                summary = json.loads(cause)
+                self.assertEqual(summary["Error"], "States.TaskFailed")
+                self.assertEqual(
+                    summary["ecs"]["Containers"],
+                    [{"Name": "ComposeRunnerContainer", "ExitCode": 137, "Reason": OOM_REASON}],
+                )
+                self.assertIn(OOM_REASON, summary["Cause"])
+                self.assertEqual(summary["meta_analysis_id"], "pFGy6g3LRo9x")
+                for needle in FORBIDDEN:
+                    self.assertNotIn(needle, cause)
 
-    def test_failures_end_in_fail_states_with_fixed_causes(self) -> None:
-        expected_catch = {
-            "RunFargateJob": "ComposeRunnerTaskFailed",
-            "RunFargateJobLarge": "ComposeRunnerTaskFailed",
-            "CheckMonthlyCost": "CostCheckFailed",
+    def test_cost_check_failure_cause(self) -> None:
+        lambda_failure = {
+            "Error": "Lambda.Unknown",
+            "Cause": json.dumps(
+                {
+                    "errorType": "RuntimeError",
+                    "errorMessage": "COST_LIMIT_USD environment variable must be set.",
+                }
+            ),
         }
-        for state_name, fail_state in expected_catch.items():
-            with self.subTest(state=state_name):
-                catchers = self.states[state_name]["Catch"]
-                self.assertEqual(len(catchers), 1)
-                self.assertEqual(catchers[0]["ErrorEquals"], ["States.ALL"])
-                self.assertEqual(catchers[0]["Next"], fail_state)
+        error, cause = self.failure_cause("CheckMonthlyCost", dict(EXECUTION_INPUT), lambda_failure)
+        self.assertEqual(error, "ComposeRunnerFailed")
+        self.assertEqual(
+            json.loads(cause)["Cause"],
+            "RuntimeError: COST_LIMIT_USD environment variable must be set.",
+        )
 
+    def test_summary_failures_have_safe_fallbacks(self) -> None:
+        run_catch = self.states["SummarizeRun"]["Catch"][0]
+        self.assertEqual(run_catch["ErrorEquals"], ["States.ALL"])
+        fallback = self.states[run_catch["Next"]]
+        self.assertEqual(fallback["Type"], "Pass")
+        self.assertTrue(fallback.get("End"))
+        self.assertEqual(
+            _apply_parameters(fallback["Parameters"], {**EXECUTION_INPUT, "ecs": _ecs_task(0)}),
+            {
+                "artifact_prefix": EXECUTION_INPUT["artifact_prefix"],
+                "meta_analysis_id": EXECUTION_INPUT["meta_analysis_id"],
+                "environment": "production",
+                "task_size": "standard",
+            },
+        )
+
+        failure_catch = self.states["SummarizeFailure"]["Catch"][0]
+        unsummarized = self.states[failure_catch["Next"]]
+        self.assertEqual(unsummarized["Type"], "Fail")
+        self.assertEqual(unsummarized["Error"], "ComposeRunnerFailed")
+        self.assertTrue(unsummarized["Cause"])
+
+    def test_fail_states_take_no_raw_error_or_cause(self) -> None:
         for name, state in self.states.items():
             if state["Type"] != "Fail":
                 continue
             with self.subTest(fail_state=name):
-                self.assertNotIn("CausePath", state)
                 self.assertNotIn("ErrorPath", state)
-                self.assertTrue(state["Cause"])
-                self.assertEqual(state["Error"], name)
-
+                if "CausePath" in state:
+                    self.assertEqual(state["CausePath"], "States.JsonToString($.summary)")
+                else:
+                    self.assertTrue(state["Cause"])
 
 if __name__ == "__main__":
     unittest.main()

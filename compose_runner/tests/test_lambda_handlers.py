@@ -211,7 +211,6 @@ def test_status_handler_succeeded(monkeypatch):
     start = datetime(2024, 1, 1, tzinfo=timezone.utc)
     stop = datetime(2024, 1, 1, 1, tzinfo=timezone.utc)
     output_payload = {
-        "status": "SUCCEEDED",
         "artifact_prefix": "artifact-1",
         "meta_analysis_id": "abc123",
     }

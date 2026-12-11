@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -39,28 +38,9 @@ DELETE_TMP_ENV = "DELETE_TMP"
 METADATA_FILENAME = "metadata.json"
 
 
-# These log lines are served to Compose by the log poller, so they name no
-# AWS resources: no bucket, no ARNs, no keys.
-_INFRA_PATTERNS = (
-    re.compile(r"arn:aws[a-z-]*:[^\s\"',]*"),
-    re.compile(r"s3://[^\s\"',]*"),
-    re.compile(r"\b[\w.-]+\.amazonaws\.com\b"),
-)
-
-
 def _log(artifact_prefix: str, message: str, **details: Any) -> None:
     payload = {"artifact_prefix": artifact_prefix, "message": message, **details}
     logger.info(json.dumps(payload))
-
-
-def _redact(text: str, *names: Optional[str]) -> str:
-    """Remove AWS resource names from free text, such as an exception message."""
-    for name in names:
-        if name:
-            text = text.replace(name, "[redacted]")
-    for pattern in _INFRA_PATTERNS:
-        text = pattern.sub("[redacted]", text)
-    return text
 
 
 def _iter_result_files(result_dir: Path) -> Iterable[Path]:
@@ -164,11 +144,7 @@ def main() -> None:
 
         _log(artifact_prefix, "workflow.success", result_url=url)
     except Exception as exc:  # noqa: broad-except
-        _log(
-            artifact_prefix,
-            "workflow.failed",
-            error=_redact(str(exc), bucket, nsc_key, nv_key),
-        )
+        _log(artifact_prefix, "workflow.failed", error=str(exc))
         raise
     finally:
         delete_tmp = _bool_from_env(os.environ.get(DELETE_TMP_ENV, "true"))

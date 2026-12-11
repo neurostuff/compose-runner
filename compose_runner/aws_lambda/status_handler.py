@@ -9,6 +9,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from compose_runner.aws_lambda.common import LambdaRequest
+from compose_runner.aws_lambda.run_summary import RUN_FIELDS, summarize_run
 
 _SFN = boto3.client(
     "stepfunctions", region_name=os.environ.get("AWS_REGION", "us-east-1")
@@ -19,11 +20,7 @@ RESULTS_BUCKET_ENV = "RESULTS_BUCKET"
 RESULTS_PREFIX_ENV = "RESULTS_PREFIX"
 METADATA_FILENAME = "metadata.json"
 
-# What a status response may carry from the execution output and from the
-# task's metadata.json. Executions started before the state machine stopped
-# writing it still hold the full ECS task description and the results bucket
-# in their output, so both are filtered here as well as at the source.
-PUBLIC_OUTPUT_FIELDS = ("status", "artifact_prefix", "meta_analysis_id")
+# What a status response may carry from the task's metadata.json.
 PUBLIC_RESULT_FIELDS = (
     "artifact_prefix",
     "meta_analysis_id",
@@ -31,10 +28,8 @@ PUBLIC_RESULT_FIELDS = (
     "compose_runner_version",
 )
 
-# Fail states in the state machine whose causes are written for users.
-PUBLIC_FAILURE_ERRORS = frozenset(
-    {"ComposeRunnerTaskFailed", "CostLimitExceeded", "CostCheckFailed"}
-)
+# The state machine's Fail state whose cause is a run summary, as JSON.
+SUMMARIZED_FAILURE_ERROR = "ComposeRunnerFailed"
 FAILURE_MESSAGES = {
     "FAILED": "The meta-analysis run failed.",
     "TIMED_OUT": "The meta-analysis run took too long and was stopped.",
@@ -80,17 +75,26 @@ def _pick(doc: Dict[str, Any], fields: tuple) -> Dict[str, Any]:
     return {field: doc[field] for field in fields if doc.get(field) is not None}
 
 
-def _failure_message(status: str, description: Dict[str, Any]) -> Optional[str]:
-    """A user-facing error for an execution that did not succeed, else None.
+def _run_output(status: str, description: Dict[str, Any]) -> Dict[str, Any]:
+    """The run summary for an execution, from its output or its failure.
 
-    Only causes written by the state machine's own Fail states are passed on:
-    any other cause may be an ECS task description or an AWS error message.
+    Executions recorded before the state machine summarized runs hold the full
+    ECS task description in their output (or, when they failed, in their
+    cause): summarize_run reduces those to the same summary.
     """
-    if status == "FAILED" and description.get("error") in PUBLIC_FAILURE_ERRORS:
-        cause = description.get("cause")
-        if cause:
-            return cause
-    return FAILURE_MESSAGES.get(status)
+    if status == "SUCCEEDED":
+        return summarize_run(_parse_output(description.get("output")))
+
+    # The execution input names the run; only the run fields are read from it.
+    doc = _pick(_parse_output(description.get("input")), RUN_FIELDS)
+    error = description.get("error")
+    cause = description.get("cause")
+    summarized = _parse_output(cause) if error == SUMMARIZED_FAILURE_ERROR else {}
+    if summarized:
+        doc.update(summarized)
+    elif error is not None or cause is not None:
+        doc["failure"] = {"Error": error, "Cause": cause}
+    return summarize_run(doc)
 
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
@@ -126,8 +130,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     if "stopDate" in description:
         body["stop_time"] = _serialize_dt(description["stopDate"])
 
-    output_doc = _parse_output(description.get("output"))
-    body["output"] = _pick(output_doc, PUBLIC_OUTPUT_FIELDS)
+    output_doc = _run_output(status, description)
+    body["output"] = output_doc
 
     artifact_prefix = description.get("name")
     if not artifact_prefix:
@@ -145,8 +149,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             if metadata:
                 body["result"] = _pick(metadata, PUBLIC_RESULT_FIELDS)
 
-    error = _failure_message(status, description)
-    if error:
-        body["error"] = error
+    if status in FAILURE_MESSAGES:
+        body["error"] = output_doc.get("Cause") or FAILURE_MESSAGES[status]
 
     return request.respond(body)
