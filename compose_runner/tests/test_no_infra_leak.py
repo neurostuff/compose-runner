@@ -108,6 +108,7 @@ FORBIDDEN = (
     "NV_KEY",
     "Environment",
     "NetworkInterfaces",
+    "compose-runner/results",
     "metadata_key",
     "artifacts_bucket",
 )
@@ -285,8 +286,7 @@ def _status_body(monkeypatch, description):
     )
     assert response["statusCode"] == 200
     body = json.loads(response["body"])
-    # The caller's own job id is echoed back; nothing else may name AWS.
-    body.pop("job_id")
+    assert "job_id" not in body
     assert_no_infra(json.dumps(body))
     return body
 
@@ -330,6 +330,36 @@ def test_status_of_a_new_successful_execution(monkeypatch):
         "compose_runner_version": "1.2.3",
     }
     assert "error" not in body
+
+
+def test_status_reads_results_where_the_execution_wrote_them(monkeypatch):
+    # The bucket or prefix may have changed since the execution started.
+    read = {}
+
+    class RecordingS3:
+        def get_object(self, Bucket, Key):
+            read.update(Bucket=Bucket, Key=Key)
+            return _FakeS3().get_object(Bucket, Key)
+
+    class FakeSFN:
+        def describe_execution(self, executionArn):
+            return _execution("SUCCEEDED", output=json.dumps(RUN_FIELDS))
+
+    monkeypatch.setenv("RESULTS_BUCKET", "a-newer-bucket")
+    monkeypatch.setenv("RESULTS_PREFIX", "newer/prefix")
+    monkeypatch.setattr(status_handler, "_SFN", FakeSFN())
+    monkeypatch.setattr(status_handler, "_S3", RecordingS3())
+    response = status_handler.handler(
+        _http_event({"job_id": EXECUTION_ARN}), context=None
+    )
+
+    assert read == {
+        "Bucket": BUCKET,
+        "Key": "compose-runner/results/artifact-1/metadata.json",
+    }
+    body = json.loads(response["body"])
+    assert body["result"]["result_url"] == LEGACY_METADATA["result_url"]
+    assert_no_infra(response["body"])
 
 
 def test_status_summarizes_a_legacy_successful_execution(monkeypatch):
@@ -439,7 +469,8 @@ def test_submit_logs_name_no_execution_arn(monkeypatch, caplog):
             return {"executionArn": EXECUTION_ARN}
 
         class exceptions:
-            class ExecutionAlreadyExists(Exception): ...
+            class ExecutionAlreadyExists(Exception):
+                pass
 
     monkeypatch.setattr(run_handler, "_SFN_CLIENT", FakeSFN())
     monkeypatch.setattr(run_handler, "_select_task_size", lambda *args: "standard")
@@ -474,7 +505,8 @@ def test_submit_failure_logs_name_no_state_machine(monkeypatch, caplog):
             )
 
         class exceptions:
-            class ExecutionAlreadyExists(Exception): ...
+            class ExecutionAlreadyExists(Exception):
+                pass
 
     monkeypatch.setattr(run_handler, "_SFN_CLIENT", FakeSFN())
     monkeypatch.setattr(run_handler, "_select_task_size", lambda *args: "standard")

@@ -122,8 +122,9 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         raise
 
     status = description["status"]
+    # The job id is the execution ARN, which names the AWS account: it is not
+    # echoed back.
     body: Dict[str, Any] = {
-        "job_id": job_id,
         "status": status,
         "start_time": _serialize_dt(description["startDate"]),
     }
@@ -141,8 +142,12 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     body["artifact_prefix"] = artifact_prefix
 
     if status in {"SUCCEEDED", "FAILED"}:
-        bucket = os.environ.get(RESULTS_BUCKET_ENV)
-        prefix = os.environ.get(RESULTS_PREFIX_ENV)
+        # Where this execution wrote its results, as recorded in its input;
+        # the input is read here only and never returned.
+        results = _parse_output(description.get("input")).get("results")
+        results = results if isinstance(results, dict) else {}
+        bucket = results.get("bucket") or os.environ.get(RESULTS_BUCKET_ENV)
+        prefix = results.get("prefix") or os.environ.get(RESULTS_PREFIX_ENV)
 
         if bucket and artifact_prefix:
             metadata = _load_metadata(bucket, prefix, artifact_prefix)

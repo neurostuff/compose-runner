@@ -389,10 +389,27 @@ class ComposeRunnerStack(Stack):
             error="CostLimitExceeded",
         )
 
-        enforce_cost_limit = sfn.Choice(self, "EnforceMonthlyCostLimit").when(
-            sfn.Condition.boolean_equals("$.cost_check.Payload.allowed", False),
-            cost_limit_exceeded,
-        ).otherwise(task_selection)
+        # The cost check returns status ERROR, with allowed false, when Cost
+        # Explorer cannot be read: that is not a spend limit being reached.
+        cost_check_failed = sfn.Fail(
+            self,
+            "CostCheckFailed",
+            error="CostCheckFailed",
+            cause="The monthly spend check could not be completed.",
+        )
+
+        enforce_cost_limit = (
+            sfn.Choice(self, "EnforceMonthlyCostLimit")
+            .when(
+                sfn.Condition.string_equals("$.cost_check.Payload.status", "ERROR"),
+                cost_check_failed,
+            )
+            .when(
+                sfn.Condition.boolean_equals("$.cost_check.Payload.allowed", False),
+                cost_limit_exceeded,
+            )
+            .otherwise(task_selection)
+        )
 
         cost_check_step = tasks.LambdaInvoke(
             self,

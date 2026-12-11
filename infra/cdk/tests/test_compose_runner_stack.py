@@ -338,6 +338,30 @@ class ComposeRunnerExecutionOutputTest(unittest.TestCase):
         self.assertEqual(unsummarized["Error"], "ComposeRunnerFailed")
         self.assertTrue(unsummarized["Cause"])
 
+    def test_cost_check_outcomes(self) -> None:
+        choice = self.states["EnforceMonthlyCostLimit"]
+
+        def next_state(payload: dict) -> str:
+            for rule in choice["Choices"]:
+                variable = rule["Variable"]
+                self.assertTrue(variable.startswith("$.cost_check.Payload."))
+                value = payload.get(variable.rsplit(".", 1)[1])
+                if "StringEquals" in rule and value == rule["StringEquals"]:
+                    return rule["Next"]
+                if "BooleanEquals" in rule and value is rule["BooleanEquals"]:
+                    return rule["Next"]
+            return choice["Default"]
+
+        # The cost check returns status ERROR when Cost Explorer cannot be read.
+        unreadable = next_state({"status": "ERROR", "allowed": False})
+        self.assertEqual(unreadable, "CostCheckFailed")
+        self.assertEqual(
+            self.states[unreadable]["Cause"],
+            "The monthly spend check could not be completed.",
+        )
+        self.assertEqual(next_state({"status": "OK", "allowed": False}), "CostLimitExceeded")
+        self.assertEqual(next_state({"status": "OK", "allowed": True}), "SelectFargateTask")
+
     def test_fail_states_take_no_raw_error_or_cause(self) -> None:
         for name, state in self.states.items():
             if state["Type"] != "Fail":
