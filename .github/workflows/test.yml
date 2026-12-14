@@ -26,7 +26,9 @@ jobs:
           python-version: '3.13'
 
       - name: Install dependencies
-        run: pip install ".[tests,aws]"
+        # The CDK requirements let the state machine tests in infra/cdk/tests
+        # run instead of being skipped.
+        run: pip install ".[tests,aws]" -r infra/cdk/requirements.txt
 
       - name: Test with pytest
         run: pytest

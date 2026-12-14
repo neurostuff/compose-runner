@@ -178,7 +178,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     try:
         response = _SFN_CLIENT.start_execution(**params)
     except _SFN_CLIENT.exceptions.ExecutionAlreadyExists as exc:
-        _log(artifact_prefix, "workflow.duplicate", error=str(exc))
+        _log(artifact_prefix, "workflow.duplicate")
         body = {
             "status": "FAILED",
             "error": "A job with the provided artifact_prefix already exists.",
@@ -188,7 +188,12 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return request.respond(body, status_code=409)
         raise ValueError(body["error"]) from exc
     except ClientError as exc:
-        _log(artifact_prefix, "workflow.failed_to_queue", error=str(exc))
+        # The AWS error message names the state machine ARN: log its code only.
+        _log(
+            artifact_prefix,
+            "workflow.failed_to_queue",
+            error_code=exc.response.get("Error", {}).get("Code"),
+        )
         message = "Failed to start compose-runner job."
         body = {"status": "FAILED", "error": message}
         if request.is_http:
@@ -196,7 +201,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         raise RuntimeError(message) from exc
 
     execution_arn = response["executionArn"]
-    _log(artifact_prefix, "workflow.queued", execution_arn=execution_arn)
+    _log(artifact_prefix, "workflow.queued")
 
     body = {
         "job_id": execution_arn,

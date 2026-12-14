@@ -226,6 +226,8 @@ class ComposeRunnerStack(Stack):
                     environment=container_env_overrides,
                 )
             ],
+            # The whole ECS task description: SummarizeRun keeps only the
+            # fields that say why the task stopped for the execution output.
             result_path="$.ecs",
         )
 
@@ -247,6 +249,8 @@ class ComposeRunnerStack(Stack):
                     environment=container_env_overrides,
                 )
             ],
+            # The whole ECS task description: SummarizeRun keeps only the
+            # fields that say why the task stopped for the execution output.
             result_path="$.ecs",
         )
 
@@ -293,27 +297,89 @@ class ComposeRunnerStack(Stack):
             )
         )
 
-        run_output = sfn.Pass(
+        # The execution output and a failed execution's cause are kept in Step
+        # Functions history and returned by DescribeExecution, so both are built
+        # by run_summary: why the run ended (ECS StopCode/StoppedReason, each
+        # container's ExitCode/Reason, the Step Functions Error/Cause) with
+        # ARNs, network details, the container environment and the image path
+        # left out. The result URL is in metadata.json, served by the status
+        # handler.
+        summary_function = lambda_.DockerImageFunction(
             self,
-            "ComposeRunnerOutput",
-            parameters={
-                "artifact_prefix.$": "$.artifact_prefix",
-                "meta_analysis_id.$": "$.meta_analysis_id",
-                "environment.$": "$.environment",
-                "results.$": "$.results",
-                "task_size.$": "$.task_size",
-                "ecs.$": "$.ecs",
-            },
+            "ComposeRunnerSummary",
+            code=lambda_image_code("compose_runner.aws_lambda.run_summary.handler"),
+            memory_size=256,
+            timeout=Duration.seconds(15),
+            description="Summarizes a compose-runner execution without infrastructure details.",
         )
+
+        run_fields = {
+            "artifact_prefix.$": "$.artifact_prefix",
+            "meta_analysis_id.$": "$.meta_analysis_id",
+            "environment.$": "$.environment",
+            "task_size.$": "$.task_size",
+        }
+
+        summarize_run = tasks.LambdaInvoke(
+            self,
+            "SummarizeRun",
+            lambda_function=summary_function,
+            payload=sfn.TaskInput.from_object({**run_fields, "ecs.$": "$.ecs"}),
+            payload_response_only=True,
+        )
+        # The meta-analysis finished: if the summary cannot be made, end with
+        # the run fields alone rather than failing a completed run.
+        summarize_run.add_catch(
+            sfn.Pass(self, "ComposeRunnerOutput", parameters=run_fields),
+            errors=["States.ALL"],
+            result_path=sfn.JsonPath.DISCARD,
+        )
+
+        # A failed RUN_JOB task's error cause is the whole ECS task description,
+        # and a failed Lambda's is its error message. Failures are summarized
+        # into the execution's cause, as JSON, before the execution fails.
+        summarize_failure = tasks.LambdaInvoke(
+            self,
+            "SummarizeFailure",
+            lambda_function=summary_function,
+            payload=sfn.TaskInput.from_object({**run_fields, "failure.$": "$.failure"}),
+            payload_response_only=True,
+            result_path="$.summary",
+        )
+        summarize_failure.add_catch(
+            sfn.Fail(
+                self,
+                "ComposeRunnerFailedUnsummarized",
+                error="ComposeRunnerFailed",
+                cause="The meta-analysis run failed. See the job logs for the error.",
+            ),
+            errors=["States.ALL"],
+            result_path=sfn.JsonPath.DISCARD,
+        )
+        summarize_failure.next(
+            sfn.Fail(
+                self,
+                "ComposeRunnerFailed",
+                error="ComposeRunnerFailed",
+                cause_path=sfn.JsonPath.json_to_string(sfn.JsonPath.object_at("$.summary")),
+            )
+        )
+
+        for run_task in (run_task_standard, run_task_large):
+            run_task.add_catch(
+                summarize_failure,
+                errors=["States.ALL"],
+                result_path="$.failure",
+            )
 
         task_selection = sfn.Choice(
             self,
             "SelectFargateTask",
         ).when(
             sfn.Condition.string_equals("$.task_size", "large"),
-            run_task_large.next(run_output),
+            run_task_large.next(summarize_run),
         ).otherwise(
-            run_task_standard.next(run_output)
+            run_task_standard.next(summarize_run)
         )
 
         cost_limit_exceeded = sfn.Fail(
@@ -323,10 +389,27 @@ class ComposeRunnerStack(Stack):
             error="CostLimitExceeded",
         )
 
-        enforce_cost_limit = sfn.Choice(self, "EnforceMonthlyCostLimit").when(
-            sfn.Condition.boolean_equals("$.cost_check.Payload.allowed", False),
-            cost_limit_exceeded,
-        ).otherwise(task_selection)
+        # The cost check returns status ERROR, with allowed false, when Cost
+        # Explorer cannot be read: that is not a spend limit being reached.
+        cost_check_failed = sfn.Fail(
+            self,
+            "CostCheckFailed",
+            error="CostCheckFailed",
+            cause="The monthly spend check could not be completed.",
+        )
+
+        enforce_cost_limit = (
+            sfn.Choice(self, "EnforceMonthlyCostLimit")
+            .when(
+                sfn.Condition.string_equals("$.cost_check.Payload.status", "ERROR"),
+                cost_check_failed,
+            )
+            .when(
+                sfn.Condition.boolean_equals("$.cost_check.Payload.allowed", False),
+                cost_limit_exceeded,
+            )
+            .otherwise(task_selection)
+        )
 
         cost_check_step = tasks.LambdaInvoke(
             self,
@@ -334,6 +417,11 @@ class ComposeRunnerStack(Stack):
             lambda_function=cost_check_function,
             payload=sfn.TaskInput.from_object({"stateInput.$": "$"}),
             result_path="$.cost_check",
+        )
+        cost_check_step.add_catch(
+            summarize_failure,
+            errors=["States.ALL"],
+            result_path="$.failure",
         )
 
         definition_chain = cost_check_step.next(enforce_cost_limit)

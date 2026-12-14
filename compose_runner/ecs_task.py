@@ -67,7 +67,6 @@ def _write_metadata(
         f"{prefix.rstrip('/')}/{artifact_prefix}" if prefix else artifact_prefix
     )
     key = f"{base_prefix}/{METADATA_FILENAME}"
-    metadata["metadata_key"] = key
     _S3_CLIENT.put_object(
         Bucket=bucket,
         Key=key,
@@ -134,16 +133,14 @@ def main() -> None:
             "artifact_prefix": artifact_prefix,
             "meta_analysis_id": meta_analysis_id,
             "result_url": url,
-            "artifacts_bucket": bucket,
-            "artifacts_prefix": prefix,
             "compose_runner_version": compose_runner_version,
         }
 
         if bucket:
             _upload_results(artifact_prefix, result_dir, bucket, prefix)
-            _log(artifact_prefix, "artifacts.uploaded", bucket=bucket, prefix=prefix)
+            _log(artifact_prefix, "artifacts.uploaded")
             _write_metadata(bucket, prefix, artifact_prefix, metadata)
-            _log(artifact_prefix, "metadata.written", bucket=bucket, prefix=prefix)
+            _log(artifact_prefix, "metadata.written")
 
         _log(artifact_prefix, "workflow.success", result_url=url)
     except Exception as exc:  # noqa: broad-except

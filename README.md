@@ -22,6 +22,21 @@ The deployed architecture works like this:
 - `ComposeRunnerLogPoller` streams the ECS CloudWatch Logs for a given `artifact_prefix`,
   while `ComposeRunnerResultsFetcher` returns presigned URLs for stored artifacts.
 
+The execution output, and a failed execution's cause, are built by
+`ComposeRunnerSummary` (`compose_runner.aws_lambda.run_summary`). They explain
+how the run ended without naming AWS infrastructure: the run fields
+(`artifact_prefix`, `meta_analysis_id`, `environment`, `task_size`), and under
+`ecs` the task's `StopCode` and `StoppedReason` and each container's `Name`,
+`ExitCode` and `Reason`. A failed run also gets the Step Functions `Error` and a
+readable `Cause`. ARNs, network details, the container environment and the
+image path are left out, and free text keeps its words with those values
+replaced by `[redacted]`. A failed run ends in the `ComposeRunnerFailed` Fail
+state, whose cause is that summary as JSON. The status endpoint returns the
+summary as `output` for both successful and failed runs, adds `result`
+(`result_url`, from `metadata.json`), and sets `error` when a run did not
+succeed. The task's logs, including its `workflow.failed` error and
+tracebacks, are passed through unchanged.
+
 1. Create a virtual environment and install the CDK dependencies:
    ```bash
    cd infra/cdk

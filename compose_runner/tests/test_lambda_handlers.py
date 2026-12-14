@@ -210,7 +210,10 @@ def test_results_handler(monkeypatch):
 def test_status_handler_succeeded(monkeypatch):
     start = datetime(2024, 1, 1, tzinfo=timezone.utc)
     stop = datetime(2024, 1, 1, 1, tzinfo=timezone.utc)
-    output_payload = {"results": {"bucket": "bucket", "prefix": "prefix"}}
+    output_payload = {
+        "artifact_prefix": "artifact-1",
+        "meta_analysis_id": "abc123",
+    }
 
     class FakeBody:
         def __init__(self, data):
@@ -239,6 +242,8 @@ def test_status_handler_succeeded(monkeypatch):
             }
             return {"Body": FakeBody(json.dumps(metadata).encode("utf-8"))}
 
+    monkeypatch.setenv("RESULTS_BUCKET", "bucket")
+    monkeypatch.setenv("RESULTS_PREFIX", "prefix")
     monkeypatch.setattr(status_handler, "_SFN", FakeSFN())
     monkeypatch.setattr(status_handler, "_S3", FakeS3())
 
@@ -250,6 +255,8 @@ def test_status_handler_succeeded(monkeypatch):
     assert body["status"] == "SUCCEEDED"
     assert body["artifact_prefix"] == "artifact-1"
     assert body["result"]["result_url"] == "https://results"
+    assert body["output"] == output_payload
+    assert "error" not in body
 
 
 def test_status_handler_missing_job_id(monkeypatch):
